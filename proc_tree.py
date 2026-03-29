@@ -1,44 +1,52 @@
 #!/usr/bin/env python3
-"""Process tree — fork, exec, wait, signals simulator."""
-import sys, random
+"""Process tree builder. Zero dependencies."""
+import os, sys
 
-class Process:
-    _pid = 0
-    def __init__(self, name, parent=None):
-        Process._pid += 1; self.pid = Process._pid
-        self.name = name; self.parent = parent
-        self.children = []; self.state = "running"; self.exit_code = None
-    def fork(self, name):
-        child = Process(name, self); self.children.append(child); return child
-    def exit(self, code=0):
-        self.state = "zombie"; self.exit_code = code
-    def wait(self):
-        zombies = [c for c in self.children if c.state == "zombie"]
-        if zombies:
-            z = zombies[0]; z.state = "reaped"; self.children.remove(z)
-            return z.pid, z.exit_code
-        return None, None
-    def kill(self, child_pid):
-        for c in self.children:
-            if c.pid == child_pid: c.exit(137); return True
-        return False
+def get_processes():
+    procs = []
+    try:
+        for pid_dir in os.listdir("/proc"):
+            if not pid_dir.isdigit(): continue
+            try:
+                with open(f"/proc/{pid_dir}/stat") as f:
+                    stat = f.read().split()
+                name = stat[1].strip("()")
+                ppid = int(stat[3])
+                procs.append({"pid": int(pid_dir), "name": name, "ppid": ppid})
+            except: pass
+    except:
+        # macOS fallback
+        import subprocess as sp
+        out = sp.check_output(["ps", "-eo", "pid,ppid,comm"], text=True)
+        for line in out.strip().splitlines()[1:]:
+            parts = line.split(None, 2)
+            if len(parts) >= 3:
+                procs.append({"pid": int(parts[0]), "ppid": int(parts[1]), "name": parts[2].split("/")[-1]})
+    return procs
 
-def print_tree(proc, indent=0):
-    prefix = "  " * indent
-    state = f"[{proc.state}]" if proc.state != "running" else ""
-    print(f"{prefix}PID {proc.pid}: {proc.name} {state}")
-    for c in proc.children: print_tree(c, indent + 1)
+def build_tree(procs):
+    by_pid = {p["pid"]: p for p in procs}
+    children = {}
+    for p in procs:
+        children.setdefault(p["ppid"], []).append(p["pid"])
+    return by_pid, children
+
+def print_tree(pid, by_pid, children, prefix="", is_last=True):
+    node = by_pid.get(pid, {"name": "?", "pid": pid})
+    connector = "└── " if is_last else "├── "
+    lines = [f"{prefix}{connector}{node['name']} ({pid})"]
+    child_pids = children.get(pid, [])
+    for i, cpid in enumerate(child_pids):
+        ext = "    " if is_last else "│   "
+        lines.extend(print_tree(cpid, by_pid, children, prefix + ext, i == len(child_pids)-1))
+    return lines
+
+def find_by_name(procs, name):
+    return [p for p in procs if name.lower() in p["name"].lower()]
 
 if __name__ == "__main__":
-    init = Process("init")
-    shell = init.fork("bash")
-    vim = shell.fork("vim")
-    ls = shell.fork("ls")
-    daemon = init.fork("sshd")
-    worker = daemon.fork("sshd-worker")
-    print("Process tree:"); print_tree(init)
-    ls.exit(0); vim.exit(0)
-    pid, code = shell.wait()
-    print(f"\nshell waited: PID {pid} exited with {code}")
-    init.kill(daemon.pid)
-    print("\nAfter kill:"); print_tree(init)
+    procs = get_processes()
+    by_pid, children = build_tree(procs)
+    root = 1
+    for line in print_tree(root, by_pid, children, "", True)[:30]:
+        print(line)
